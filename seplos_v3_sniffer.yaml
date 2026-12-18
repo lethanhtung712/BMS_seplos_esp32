@@ -1,596 +1,857 @@
-external_components:
-  - source:
-      type: git
-      url: https://github.com/DpunktS/seplos_v3_sniffer
+esphome:
+  name: seplos-sniffer
+  friendly_name: Seplos BMS Sniffer
+  compile_process_limit: 1
 
 esp32:
   board: esp32dev
   framework:
     type: arduino
 
+external_components:
+  - source:
+      type: git
+      url: https://github.com/lethanhtung712/BMS_seplos_esp32
+
+wifi:
+  id: wifi_component
+  networks:
+    - ssid: "smart"
+      password: "0944937739@"
+  manual_ip:
+    static_ip: 192.168.17.99
+    gateway: 192.168.17.1
+    subnet: 255.255.255.0
+    dns1: 192.168.17.1
+    dns2: 8.8.8.8
+  output_power: 17dB
+  power_save_mode: none
+  reboot_timeout: 0s
+  fast_connect: false
+  ap:
+    ssid: "BMS-Monitor-Fallback"
+    password: "12345678@"
+    ap_timeout: 60s
+
+captive_portal:
+
+api:
+  reboot_timeout: 0s
+  encryption:
+    key: "sNF6pglY5GUprrKk7z17oR8Luvd24Lf1vxpde/l8kNQ="
+
+ota:
+  - platform: esphome
+
+web_server:
+  port: 80
+  local: true
+
+logger:
+  level: WARN
+
 uart:
-- id: seplos
-  tx_pin: GPIO1
-  rx_pin: GPIO3
-  baud_rate: 19200
-  rx_buffer_size: 2048
+  - id: seplos
+    tx_pin: GPIO16
+    rx_pin: GPIO17
+    baud_rate: 19200
+    rx_buffer_size: 2048
 
-
-substitutions:
-  time: "5" # update interval for all data points
-  
 seplos_parser:
   id: seplos_v3
-  bms_count: 2  # Anzahl der Akku's (max. 16)
-  update_interval: ${time}
-  uart_id: seplos  # SeplosParser verwendet diese UART ID
+  bms_count: 2
+  update_interval: 5
+  uart_id: seplos
 
+# =====================================================================
+# BIẾN TOÀN CỤC QUẢN LÝ CHẾ ĐỘ TEST PHẦN CỨNG
+# =====================================================================
+globals:
+  - id: test_alarm_active
+    type: bool
+    restore_value: no
+    initial_value: 'false'
+
+# =====================================================================
+# CÔNG TẮC & NÚT BẤM HỆ THỐNG TRÊN WEB & HOME ASSISTANT
+# =====================================================================
+switch:
+  - platform: template
+    name: "Cho phép Loa báo lỗi BMS"
+    id: buzzer_enable
+    icon: "mdi:volume-high"
+    optimistic: true
+    restore_mode: RESTORE_DEFAULT_ON
+    turn_off_action:
+      - light.turn_off: alarm_buzzer
+
+button:
+  - platform: restart
+    name: "Khởi động lại Seplos Sniffer"
+    icon: "mdi:restart"
+
+  # Nút bấm Test đèn GPIO4 và loa GPIO5 trong 3 giây
+  - platform: template
+    name: "Test Đèn & Loa Cảnh Báo"
+    id: test_alarm_button
+    icon: "mdi:bell-ring"
+    on_press:
+      - lambda: |-
+          id(test_alarm_active) = true;
+      - light.turn_on:
+          id: alarm_led
+          effect: "Canh Bao BMS"
+      - light.turn_on:
+          id: alarm_buzzer
+          effect: "Keu Canh Bao"
+      - delay: 3s
+      - lambda: |-
+          id(test_alarm_active) = false;
+      - light.turn_off: alarm_led
+      - light.turn_off: alarm_buzzer
+
+# =====================================================================
+# 3 ĐẦU RA BÁO HIỆU: LED WI-FI (GPIO2), LED LỖI (GPIO4), LOA CÒI (GPIO5)
+# =====================================================================
+output:
+  - platform: gpio
+    id: out_wifi_led
+    pin: GPIO2
+    # inverted: true
+
+  - platform: gpio
+    id: out_alarm_led
+    pin: GPIO4
+    # inverted: true
+
+  - platform: gpio
+    id: out_alarm_buzzer
+    pin: GPIO5
+    # inverted: true
+
+light:
+  - platform: binary
+    name: "WiFi Status LED"
+    id: wifi_led
+    output: out_wifi_led
+    internal: true
+    effects:
+      - strobe:
+          name: "Nhay Nhanh"
+          colors:
+            - state: true
+              duration: 150ms
+            - state: false
+              duration: 150ms
+      - strobe:
+          name: "Nhay Vua"
+          colors:
+            - state: true
+              duration: 500ms
+            - state: false
+              duration: 500ms
+      - strobe:
+          name: "Nhay Cham"
+          colors:
+            - state: true
+              duration: 200ms
+            - state: false
+              duration: 1800ms
+
+  - platform: binary
+    name: "BMS Alarm LED"
+    id: alarm_led
+    output: out_alarm_led
+    internal: true
+    effects:
+      - strobe:
+          name: "Canh Bao BMS"
+          colors:
+            - state: true
+              duration: 50ms
+            - state: false
+              duration: 50ms
+
+  - platform: binary
+    name: "BMS Alarm Buzzer"
+    id: alarm_buzzer
+    output: out_alarm_buzzer
+    internal: true
+    effects:
+      - strobe:
+          name: "Keu Canh Bao"
+          colors:
+            - state: true
+              duration: 150ms
+            - state: false
+              duration: 850ms
+
+interval:
+  - interval: 5s
+    then:
+      - lambda: |-
+          // --- 1. ĐIỀU KHIỂN ĐÈN BÁO SÓNG WI-FI (GPIO2) ---
+          static int last_wifi_state = -1;
+          int new_wifi_state = 0;
+
+          if (!id(wifi_component).is_connected()) {
+            new_wifi_state = 0;
+          } else {
+            float rssi = id(wifi_signal_dbm).state;
+            if (!isnan(rssi)) {
+              if (rssi >= -60.0f || (last_wifi_state == 4 && rssi >= -61.5f)) {
+                new_wifi_state = 4;      // >= -60 dBm: Sáng đứng yên
+              } else if (rssi >= -70.0f || (last_wifi_state == 3 && rssi >= -71.5f)) {
+                new_wifi_state = 3;      // -70 đến -61 dBm: Nháy nhanh
+              } else if (rssi >= -80.0f || (last_wifi_state == 2 && rssi >= -81.5f)) {
+                new_wifi_state = 2;      // -80 đến -71 dBm: Nháy chậm hơn
+              } else if (rssi >= -95.0f || (last_wifi_state == 1 && rssi >= -96.5f)) {
+                new_wifi_state = 1;      // -95 đến -81 dBm: Nháy chậm từng nhịp
+              } else {
+                new_wifi_state = 0;      // < -95 dBm: Tắt đèn
+              }
+            }
+          }
+
+          if (new_wifi_state != last_wifi_state) {
+            last_wifi_state = new_wifi_state;
+            if (new_wifi_state == 0) {
+              auto call = id(wifi_led).turn_off();
+              call.perform();
+            } else {
+              auto call = id(wifi_led).turn_on();
+              if (new_wifi_state == 4) {
+                call.set_effect("None");
+              } else if (new_wifi_state == 3) {
+                call.set_effect("Nhay Nhanh");
+              } else if (new_wifi_state == 2) {
+                call.set_effect("Nhay Vua");
+              } else if (new_wifi_state == 1) {
+                call.set_effect("Nhay Cham");
+              }
+              call.perform();
+            }
+          }
+
+          // --- 2. ĐIỀU KHIỂN ĐÈN LỖI (GPIO4) & LOA CẢNH BÁO BMS (GPIO5) ---
+          // Nếu đang trong 3 giây bấm nút Test thì không can thiệp
+          if (id(test_alarm_active)) return;
+
+          static int last_alarm_state = -1;
+          static int last_buzzer_state = -1;
+
+          auto has_alarm = [](const std::string &s) -> bool {
+            return !s.empty() && s != "None" && s != "none" && s != "OK" && s != "ok" && s != "0";
+          };
+
+          bool bms_fault = has_alarm(id(bms0_alarms).state) ||
+                           has_alarm(id(bms0_protections).state) ||
+                           has_alarm(id(bms1_alarms).state) ||
+                           has_alarm(id(bms1_protections).state);
+
+          int new_alarm_state = bms_fault ? 1 : 0;
+          if (new_alarm_state != last_alarm_state) {
+            last_alarm_state = new_alarm_state;
+            if (new_alarm_state == 1) {
+              auto call = id(alarm_led).turn_on();
+              call.set_effect("Canh Bao BMS");
+              call.perform();
+            } else {
+              auto call = id(alarm_led).turn_off();
+              call.perform();
+            }
+          }
+
+          int new_buzzer_state = (bms_fault && id(buzzer_enable).state) ? 1 : 0;
+          if (new_buzzer_state != last_buzzer_state) {
+            last_buzzer_state = new_buzzer_state;
+            if (new_buzzer_state == 1) {
+              auto call = id(alarm_buzzer).turn_on();
+              call.set_effect("Keu Canh Bao");
+              call.perform();
+            } else {
+              auto call = id(alarm_buzzer).turn_off();
+              call.perform();
+            }
+          }
+
+# =====================================================================
+# BỘ LỌC CHUẨN (YAML ANCHORS) - CHỐNG SPAM API/WEB & GIẢM TẢI ESP32
+# =====================================================================
+.anchors:
+  filter_cell: &filter_cell
+    filters:
+      - throttle: 5s
+      - or:
+          - delta: 0.005
+          - heartbeat: 60s
+
+  filter_pack_v: &filter_pack_v
+    filters:
+      - throttle: 5s
+      - or:
+          - delta: 0.05
+          - heartbeat: 60s
+
+  filter_curr: &filter_curr
+    filters:
+      - throttle: 5s
+      - or:
+          - delta: 0.2
+          - heartbeat: 30s
+
+  filter_temp: &filter_temp
+    filters:
+      - throttle: 5s
+      - or:
+          - delta: 0.5
+          - heartbeat: 60s
+
+  filter_cap: &filter_cap
+    filters:
+      - throttle: 5s
+      - or:
+          - delta: 0.2
+          - heartbeat: 60s
+
+  filter_static: &filter_static
+    filters:
+      - or:
+          - delta: 0.1
+          - heartbeat: 300s
+
+# =====================================================================
+# CẢM BIẾN DỮ LIỆU
+# =====================================================================
 sensor:
- # bms0
+  - platform: wifi_signal
+    name: "WiFi Signal Strength"
+    id: wifi_signal_dbm
+    update_interval: 5s
+
+  - platform: uptime
+    name: "Uptime Seconds"
+    id: uptime_sec
+    update_interval: 60s
+    internal: true
+    on_value:
+      then:
+        - component.update: uptime_human
+
+  # ==================== BMS 0 ====================
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 pack_voltage
     unit_of_measurement: "V"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_pack_v
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 current
     unit_of_measurement: "A"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_curr
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 remaining_capacity
     unit_of_measurement: "Ah"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cap
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 total_capacity
     unit_of_measurement: "Ah"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 total_discharge_capacity
     unit_of_measurement: "Ah"
     accuracy_decimals: 0
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 soc
     unit_of_measurement: "%"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cap
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 soh
     unit_of_measurement: "%"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cycle_count
     unit_of_measurement: "cycles"
     accuracy_decimals: 0
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 average_cell_voltage
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 average_cell_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 max_cell_voltage
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 min_cell_voltage
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-        - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 delta_cell_voltage
-    unit_of_measurement: mV
+    unit_of_measurement: "mV"
     accuracy_decimals: 0
     filters:
-        - throttle: ${time}s
+      - throttle: 5s
+      - or:
+          - delta: 3.0
+          - heartbeat: 60s
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 max_cell_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 min_cell_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 maxdiscurt
-    unit_of_measurement: A
+    unit_of_measurement: "A"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 maxchgcurt
-    unit_of_measurement: A
+    unit_of_measurement: "A"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
+
+  # BMS 0 - 16 Cells
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_1
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_2
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_3
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_4
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_5
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
-  - platform: seplos_parser
-    seplos_parser_id: seplos_v3
-    name: bms0 cell_5
-    unit_of_measurement: V
-    accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_6
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_7
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_8
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_9
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_10
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_11
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_12
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_13
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_14
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_15
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_16
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
+
+  # BMS 0 - Temperatures
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_temp_1
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_temp_2
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_temp_3
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 cell_temp_4
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 case_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 power_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
- # bms1
+    <<: *filter_temp
+
+  # ==================== BMS 1 ====================
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 pack_voltage
     unit_of_measurement: "V"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_pack_v
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 current
     unit_of_measurement: "A"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_curr
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 remaining_capacity
     unit_of_measurement: "Ah"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cap
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 total_capacity
     unit_of_measurement: "Ah"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 total_discharge_capacity
     unit_of_measurement: "Ah"
     accuracy_decimals: 0
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 soc
     unit_of_measurement: "%"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cap
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 soh
     unit_of_measurement: "%"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cycle_count
     unit_of_measurement: "cycles"
     accuracy_decimals: 0
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 average_cell_voltage
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 average_cell_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 max_cell_voltage
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 min_cell_voltage
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-        - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 delta_cell_voltage
-    unit_of_measurement: mV
+    unit_of_measurement: "mV"
     accuracy_decimals: 0
     filters:
-        - throttle: ${time}s
+      - throttle: 5s
+      - or:
+          - delta: 3.0
+          - heartbeat: 60s
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 max_cell_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 min_cell_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 maxdiscurt
-    unit_of_measurement: A
+    unit_of_measurement: "A"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 maxchgcurt
-    unit_of_measurement: A
+    unit_of_measurement: "A"
     accuracy_decimals: 2
-    filters:
-      - throttle: ${time}s
+    <<: *filter_static
+
+  # BMS 1 - 16 Cells
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_1
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_2
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_3
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_4
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_5
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
-  - platform: seplos_parser
-    seplos_parser_id: seplos_v3
-    name: bms1 cell_5
-    unit_of_measurement: V
-    accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_6
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_7
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_8
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_9
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_10
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_11
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_12
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_13
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_14
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_15
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_16
-    unit_of_measurement: V
+    unit_of_measurement: "V"
     accuracy_decimals: 3
-    filters:
-      - throttle: ${time}s
+    <<: *filter_cell
+
+  # BMS 1 - Temperatures
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_temp_1
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_temp_2
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_temp_3
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 cell_temp_4
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 case_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 power_temp
-    unit_of_measurement: °C
+    unit_of_measurement: "°C"
     accuracy_decimals: 1
-    filters:
-      - throttle: ${time}s
+    <<: *filter_temp
 
+# =====================================================================
+# CẢM BIẾN TRẠNG THÁI (TEXT SENSORS)
+# =====================================================================
 text_sensor:
- # bms0
+  - platform: template
+    name: "Thời gian hoạt động (Uptime)"
+    id: uptime_human
+    icon: "mdi:clock-start"
+    update_interval: never
+    lambda: |-
+      if (isnan(id(uptime_sec).state)) return {"Đang khởi tạo..."};
+      uint32_t seconds = (uint32_t) id(uptime_sec).state;
+      uint32_t days = seconds / 86400;
+      seconds %= 86400;
+      uint32_t hours = seconds / 3600;
+      seconds %= 3600;
+      uint32_t minutes = seconds / 60;
+      char buf[32];
+      if (days > 0) {
+        snprintf(buf, sizeof(buf), "%lud %luh %lum", (unsigned long)days, (unsigned long)hours, (unsigned long)minutes);
+      } else {
+        snprintf(buf, sizeof(buf), "%luh %lum", (unsigned long)hours, (unsigned long)minutes);
+      }
+      return {std::string(buf)};
+
+  # BMS 0 Status
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 system_status
@@ -609,10 +870,13 @@ text_sensor:
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 active_alarms
+    id: bms0_alarms
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms0 active_protections
- # bms1
+    id: bms0_protections
+
+  # BMS 1 Status
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 system_status
@@ -631,6 +895,8 @@ text_sensor:
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 active_alarms
+    id: bms1_alarms
   - platform: seplos_parser
     seplos_parser_id: seplos_v3
     name: bms1 active_protections
+    id: bms1_protections
